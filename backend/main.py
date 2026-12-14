@@ -1154,6 +1154,10 @@ async def claim_bonus(request: dict, db: Session = Depends(get_db)):
             "credits_left": user.credits_paid or 0, "stars_left": user.credits_paid or 0}
 
 
+# === DEBUG: check static_dist ===
+import os as _os_dbg
+print("DEBUG _DIST exists:", _os_dbg.path.isdir("/app/static_dist"), flush=True)
+print("DEBUG _DIST contents:", _os_dbg.listdir("/app/static_dist") if _os_dbg.path.isdir("/app/static_dist") else "NONE", flush=True)
 # === SPA frontend (Docker-деплой): раздаём собранный Vite dist ===
 from fastapi.staticfiles import StaticFiles as _SF
 
