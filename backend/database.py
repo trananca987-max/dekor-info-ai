@@ -6,22 +6,62 @@ from .models import Base
 
 load_dotenv()
 
-# DATA_DIR: persistent volume mount (Railway /data). Local dev: current dir.
+# DATA_DIR: persistent storage. On Turso we still need a local dir for uploads/results.
 DATA_DIR = os.getenv("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{os.path.join(DATA_DIR, 'dekorinfo.db')}")
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 
-# Create engine
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {}
-)
+# Fallback SQLite URL
+SQLITE_URL = os.getenv("DATABASE_URL", "")
+
+
+def _build_engine():
+    """Build SQLAlchemy engine.
+
+    Priority:
+    1. Turso (libsql) if TURSO_DATABASE_URL is set — persistent, free, no card.
+    2. SQLite at DATABASE_URL / DATA_DIR otherwise (ephemeral on free plans).
+    """
+    if TURSO_DATABASE_URL:
+        try:
+            import libsql
+        except ImportError:
+            libsql = None
+        if libsql is not None:
+            class _ConnProxy:
+                def __init__(self, conn):
+                    self._conn = conn
+                def create_function(self, *a, **k):
+                    # libsql connections lack create_function; make it a no-op
+                    return None
+                def __getattr__(self, name):
+                    return getattr(self._conn, name)
+                def __enter__(self):
+                    return self._conn.__enter__()
+                def __exit__(self, *a):
+                    return self._conn.__exit__(*a)
+
+            def _connect():
+                return _ConnProxy(
+                    libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+                )
+
+            return create_engine("sqlite://", creator=_connect)
+
+    # SQLite fallback
+    db_url = SQLITE_URL if SQLITE_URL else f"sqlite:///{os.path.join(DATA_DIR, 'dekorinfo.db')}"
+    connect_args = {"check_same_thread": False} if "sqlite" in db_url else {}
+    return create_engine(db_url, connect_args=connect_args)
+
+
+engine = _build_engine()
 
 # Create session maker
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-# Create tables
+# Create tables (no-op if they already exist)
 def init_db():
     Base.metadata.create_all(bind=engine)
 
