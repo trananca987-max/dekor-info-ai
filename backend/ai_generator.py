@@ -2,16 +2,20 @@
 AnyModel AI Generator — генерация дизайна интерьера через anymodel.org
 Замена Replicate SDXL. Схема проверена живыми тестами 2026-08-24 (см. Obsidian серию 3-7).
 
-Движки:
-- img2img (фото пользователя): ag/gemini-3.1-flash-image через /v1/chat/completions
-  quality: low (PRO) | medium (PREMIUM) — параметр reasoning_effort
-- premium t2i/img2img: cx/gpt-image-2 через /v1/images/generations, поле images, quality low/medium (PREMIUM PRO)
-- t2i без фото: am/flux.2-klein-4b (бесплатно)
+Движок (2026-12-14): cx/gpt-image-2.5 через /v1/images/generations.
+Референс — поле images (data URL base64).
+Качество: low (черновик) | medium (PRO/PREMIUM) | high (HD).
+
+Резерв по списку IMAGE_MODEL_FALLBACK: cx/gpt-image-2.6, flow/nano-banana-3.
+(flow/nano-banana-2 не используем — самая дорогая. ag/gemini-3.1-flash-image
+отключён провайдером 2026-11-09, на нём падали все тарифы.)
 
 Важно:
 - Обязателен User-Agent заголовок (иначе Cloudflare 403)
-- Ответ images API: чистый JSON или SSE (event: done) — парсить оба
-- Таймаут >= 60с
+- cx/gpt-image-* рисует до 3 минут — берём SSE, иначе CDN рвёт соединение
+- Ответ images API: чистый JSON или SSE (event: done / event: error)
+- 503 upstream_overloaded — временно; повторяем запрос, потом резерв
+- Таймаут >= 300с
 """
 import os
 import base64
@@ -30,13 +34,22 @@ ANYMODEL_BASE = "https://anymodel.org"
 DATA_DIR = os.getenv("DATA_DIR", ".")
 RESULTS_DIR = os.path.join(DATA_DIR, "results")
 
+# Модель генерации (2026-12-14): cx/gpt-image-2.5 — text2img + edit по референсу
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "cx/gpt-image-2.5")
+# Резерв: список через запятую, пробуем по порядку
+IMAGE_MODEL_FALLBACK = os.getenv("IMAGE_MODEL_FALLBACK",
+                                 "cx/gpt-image-2.6,flow/nano-banana-3")
+IMAGE_MODELS_FALLBACK = [m.strip() for m in IMAGE_MODEL_FALLBACK.split(",") if m.strip()]
+IMAGE_TIMEOUT = 360          # cx/gpt-image-* может рисовать до 3 минут
+IMAGE_ATTEMPTS = 2           # повторы при 503/429, потом резерв
+
 # Модели и качество по тарифам (серия 6d + SPEC_decor_ai 5)
 TIER_ENGINE = {
     # tier: (model, mode, quality_param)
-    "pro":     ("ag/gemini-3.1-flash-image", "chat", {"reasoning_effort": "low"}),
-    "free_low": ("ag/gemini-3.1-flash-image", "chat", {"reasoning_effort": "low"}),  # черновик + вотермарка
-    "premium": ("ag/gemini-3.1-flash-image", "chat", {"reasoning_effort": "medium"}),
-    "premium_pro": ("cx/gpt-image-2", "images", {"quality": "low"}),
+    "pro":     (IMAGE_MODEL, "images", {"quality": "medium"}),
+    "free_low": (IMAGE_MODEL, "images", {"quality": "low"}),  # черновик + вотермарка
+    "premium": (IMAGE_MODEL, "images", {"quality": "medium"}),
+    "premium_pro": (IMAGE_MODEL, "images", {"quality": "high"}),  # HD
 }
 
 # Промпт режима «Пустая комната» (серия 7b — vision-верифицирован)
@@ -59,22 +72,38 @@ class AnyModelGenerator:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {ANYMODEL_KEY}",
             "User-Agent": "dekor-info-app/1.0",
+            # SSE держит соединение живым на медленных gpt-image моделях
+            "Accept": "text/event-stream",
         }
+
+    @staticmethod
+    def _image_from_json(j: dict) -> bytes:
+        """Достаёт картинку из ответа images API: b64_json или url."""
+        item = (j.get("data") or [{}])[0]
+        b64 = item.get("b64_json")
+        if b64:
+            return base64.b64decode(b64)
+        url = item.get("url")
+        if url:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                return r.read()
+        raise Exception("Empty image in response")
 
     def _parse_image_response(self, raw: bytes) -> bytes:
         """Парсит оба формата ответа: чистый JSON и SSE-стрим."""
-        txt = raw.decode("utf-8", errors="replace")
+        txt = raw.decode("utf-8", errors="replace").strip()
         if txt.startswith("{"):
             j = json.loads(txt)
-        else:
-            m = re.search(r"event: done\ndata: (.+)", txt)
-            if not m:
-                raise Exception(f"No image in response: {txt[:200]}")
-            j = json.loads(m.group(1).strip())
-        b64 = j["data"][0].get("b64_json")
-        if not b64:
-            raise Exception("Empty b64_json in response")
-        return base64.b64decode(b64)
+            if "error" in j:
+                raise Exception(str(j["error"].get("message") or j["error"])[:300])
+            return self._image_from_json(j)
+        m = re.search(r"event: done\s*\ndata: (.+)", txt)
+        if not m:
+            err = re.search(r"event: error\s*\ndata: (.+)", txt)
+            if err:
+                raise Exception(f"Image API error: {err.group(1)[:250]}")
+            raise Exception(f"No image in response: {txt[:200]}")
+        return self._image_from_json(json.loads(m.group(1).strip()))
 
     def _request_with_retry(self, req: urllib.request.Request, timeout: int = 120, max_retries: int = 3) -> bytes:
         """Выполняет HTTP запрос с повторными попытками при 503/502/504/429/таймаутах.
@@ -117,35 +146,44 @@ class AnyModelGenerator:
                 raise Exception("Не удалось связаться с сервером генерации. Проверьте интернет или повторите через минуту")
         raise Exception("Сервер генерации временно недоступен. Попробуйте чуть позже — баланс сохранён")
 
-    def _img2img_chat(self, image_bytes: bytes, prompt: str, extra: dict) -> bytes:
-        """gemini-3.1-flash-image: референс через chat/completions."""
-        b64 = base64.b64encode(image_bytes).decode()
-        body = {
-            "model": "ag/gemini-3.1-flash-image",
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {
-                    "url": f"data:image/jpeg;base64,{b64}"}},
-            ]}],
-        }
-        body.update(extra)
+    def _post_images(self, body: dict) -> bytes:
+        """Один запрос к images/generations с SSE-разбором на лету."""
         req = urllib.request.Request(
-            f"{ANYMODEL_BASE}/v1/chat/completions",
+            f"{ANYMODEL_BASE}/v1/images/generations",
             data=json.dumps(body).encode(), method="POST")
         for k, v in self._headers().items():
             req.add_header(k, v)
-        
-        raw_resp = self._request_with_retry(req, timeout=120)
-        j = json.loads(raw_resp.decode("utf-8", errors="replace"))
-        content = j["choices"][0]["message"].get("content", "")
-        m = re.search(r"data:image/[a-z]+;base64,([A-Za-z0-9+/=]+)", content)
-        if not m:
-            raise Exception(f"No image in chat response: {content[:150]}")
-        return base64.b64decode(m.group(1))
+        with urllib.request.urlopen(req, timeout=IMAGE_TIMEOUT) as r:
+            ctype = (r.headers.get("content-type") or "").lower()
+            if "event-stream" not in ctype:
+                return self._parse_image_response(r.read())
+            event = ""
+            done = None
+            error = None
+            for line in r:
+                s = line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if s.startswith("event:"):
+                    event = s[6:].strip()
+                elif s.startswith("data:"):
+                    data = s[5:].strip()
+                    if event == "done":
+                        done = data
+                    elif event == "error":
+                        error = data
+            if done:
+                return self._image_from_json(json.loads(done))
+            if error:
+                raise Exception(f"Image API error: {error[:250]}")
+            raise Exception("No image in SSE response")
 
     def _images_api(self, prompt: str, extra: dict,
-                    ref_bytes: bytes = None, model: str = "cx/gpt-image-2") -> bytes:
-        """images/generations: t2i или img2img для gpt-image-2."""
+                    ref_bytes: bytes = None, model: str = IMAGE_MODEL,
+                    attempts: int = IMAGE_ATTEMPTS) -> bytes:
+        """images/generations: t2i или edit по референсу (поле images).
+
+        503 upstream_overloaded / 429 — провайдер временно занят:
+        повторяем запрос. За неудачный запрос провайдер не списывает.
+        """
         body = {
             "model": model,
             "prompt": prompt,
@@ -158,14 +196,31 @@ class AnyModelGenerator:
         if ref_bytes is not None:
             b64 = base64.b64encode(ref_bytes).decode()
             body["images"] = [f"data:image/jpeg;base64,{b64}"]
-        req = urllib.request.Request(
-            f"{ANYMODEL_BASE}/v1/images/generations",
-            data=json.dumps(body).encode(), method="POST")
-        for k, v in self._headers().items():
-            req.add_header(k, v)
-        
-        raw = self._request_with_retry(req, timeout=150)
-        return self._parse_image_response(raw)
+
+        last = None
+        for attempt in range(attempts):
+            try:
+                return self._post_images(body)
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", errors="replace")[:400]
+                last = f"HTTP {e.code}: {raw}"
+                if e.code not in (429, 500, 502, 503, 504):
+                    raise Exception(last)
+                wait = 20 + 20 * attempt
+                m = re.search(r'"retry_after_seconds"\s*:\s*(\d+)', raw)
+                if m:
+                    wait = min(int(m.group(1)), 90)
+            except Exception as e:
+                last = str(e)
+                busy = ("upstream_overloaded" in last or "temporarily" in last
+                        or "overloaded" in last)
+                if not busy or attempt == attempts - 1:
+                    raise
+                wait = 30 + 30 * attempt
+            print(f"⚠️ {model} attempt {attempt + 1}/{attempts} failed: {last[:160]}")
+            if attempt < attempts - 1:
+                time.sleep(wait)
+        raise Exception(last or "Image generation failed")
 
     def _apply_watermark(self, image_bytes: bytes) -> bytes:
         """Вотермарка для черновиков (Low) — SPEC 4: бесплатные черновики идут с меткой."""
@@ -329,10 +384,26 @@ class AnyModelGenerator:
         else:  # style
             prompt = f"{style_prompt}. Keep the room structure, windows and layout unchanged."
 
-        if api_mode == "chat":
-            result = self._img2img_chat(img_bytes, prompt, extra)
-        else:
+        try:
             result = self._images_api(prompt, extra, ref_bytes=img_bytes, model=model)
+        except Exception as e:
+            err = e
+            for fb in IMAGE_MODELS_FALLBACK:
+                if fb == model:
+                    continue
+                print(f"⚠️ {model} failed ({str(err)[:150]}), fallback → {fb}")
+                try:
+                    # quality передаём только моделям cx/gpt-image-*
+                    fb_extra = extra if "gpt-image" in fb else {}
+                    result = self._images_api(prompt, fb_extra, ref_bytes=img_bytes,
+                                              model=fb, attempts=1)
+                    model = fb
+                    err = None
+                    break
+                except Exception as e2:
+                    err = e2
+            if err is not None:
+                raise err
 
         # Черновик (free_low) — вотермарка (SPEC 4)
         if tier == "free_low":

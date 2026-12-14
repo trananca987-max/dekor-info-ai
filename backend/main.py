@@ -78,40 +78,37 @@ generation_tasks = {}
 @app.on_event("startup")
 async def startup_event():
     print("🚀 Декор Инфо AI Designer API started! (PATCH v2.2)")
-    # --- Миграция схемы: колонки SPEC v2.0 (остаются валидными в v2.2) ---
+    # --- Миграция схемы: добавляем ЛЮБЫЕ колонки моделей, которых нет в старой БД ---
+    # (у старых баз не было quota_medium/quota_low/quota_hd и др. → API падал с 500)
     try:
         from sqlalchemy import inspect, text
+        from .models import Base as _Base
         insp = inspect(engine)
-        want_users = {
-            "credits_paid": "INTEGER DEFAULT 0",
-            "credits_free_daily": "INTEGER DEFAULT 0",
-            "free_daily_date": "VARCHAR",
-            "free_week_date": "VARCHAR",
-            "starter_grant_given": "BOOLEAN DEFAULT 0",
-            "example_gen_used": "BOOLEAN DEFAULT 0",  # legacy: механика удалена (§9), колонка остаётся
-            "has_ever_paid": "BOOLEAN DEFAULT 0",
-            "first_seen_at": "DATETIME",
-            "timezone": "VARCHAR DEFAULT 'Europe/Moscow'",
-            "day6_notified_at": "DATETIME",
-        }
-        want_gens = {
-            "wallet": "VARCHAR",
-            "job_id": "VARCHAR",
-            "room_type": "VARCHAR",
-            "palette_id": "VARCHAR",
-            "photo_hash": "VARCHAR",
-        }
+
+        def _default_sql(col) -> str:
+            d = getattr(col.default, "arg", None)
+            if d is None or callable(d):
+                return ""
+            if isinstance(d, bool):
+                return f" DEFAULT {1 if d else 0}"
+            if isinstance(d, (int, float)):
+                return f" DEFAULT {d}"
+            if isinstance(d, str):
+                return " DEFAULT '" + d.replace("'", "''") + "'"
+            return ""
+
         with engine.begin() as conn:
-            have_users = {c["name"] for c in insp.get_columns("users")}
-            for col, typ in want_users.items():
-                if col not in have_users:
-                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {col} {typ}"))
-                    print(f"🔧 ALTER users ADD {col}")
-            have_gens = {c["name"] for c in insp.get_columns("generations")}
-            for col, typ in want_gens.items():
-                if col not in have_gens:
-                    conn.execute(text(f"ALTER TABLE generations ADD COLUMN {col} {typ}"))
-                    print(f"🔧 ALTER generations ADD {col}")
+            for table in _Base.metadata.sorted_tables:
+                if not insp.has_table(table.name):
+                    continue
+                have = {c["name"] for c in insp.get_columns(table.name)}
+                for col in table.columns:
+                    if col.name in have or col.primary_key:
+                        continue
+                    typ = col.type.compile(engine.dialect)
+                    conn.execute(text(
+                        f"ALTER TABLE {table.name} ADD COLUMN {col.name} {typ}{_default_sql(col)}"))
+                    print(f"🔧 ALTER {table.name} ADD {col.name} {typ}")
     except Exception as e:
         print(f"⚠️ Schema migration skipped: {e}")
 
