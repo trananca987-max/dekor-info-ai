@@ -105,47 +105,6 @@ class AnyModelGenerator:
             raise Exception(f"No image in response: {txt[:200]}")
         return self._image_from_json(json.loads(m.group(1).strip()))
 
-    def _request_with_retry(self, req: urllib.request.Request, timeout: int = 120, max_retries: int = 3) -> bytes:
-        """Выполняет HTTP запрос с повторными попытками при 503/502/504/429/таймаутах.
-        
-        БАГ-1 митигация: логирует предупреждение, если баланс AnyModel низкий.
-        """
-        import urllib.error
-        for attempt in range(1, max_retries + 1):
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
-                    raw = r.read()
-                    # Алерт баланса (БАГ-1): AnyModel не отдаёт usage для images API,
-                    # но может вернуть X-Remaining-Credits или 402 при исчерпании.
-                    # Логируем предупреждение для мониторинга.
-                    try:
-                        remaining = r.headers.get('X-Remaining-Credits') or r.headers.get('X-Remaining-Balance')
-                        if remaining and float(remaining) < 5.0:
-                            print(f"⚠️ ANYMODEL LOW BALANCE: {remaining} (threshold: $5)")
-                    except Exception:
-                        pass
-                    return raw
-            except urllib.error.HTTPError as e:
-                # Временные ошибки серверов AnyModel/Upstream
-                if e.code in (500, 502, 503, 504, 429) and attempt < max_retries:
-                    wait_sec = attempt * 3
-                    print(f"AnyModel HTTP {e.code} on attempt {attempt}/{max_retries}. Retrying in {wait_sec}s...")
-                    time.sleep(wait_sec)
-                    continue
-                if e.code == 429:
-                    raise Exception("Сервер генерации сейчас сильно загружен. Подождите полминуты и попробуйте снова — баланс сохранён")
-                if e.code == 503:
-                    raise Exception("Сервер генерации временно перегружен. Попробуйте ещё раз через минуту — баланс сохранён")
-                raise Exception(f"Ошибка сервиса генерации ({e.code}): {e.reason}")
-            except Exception as e:
-                if attempt < max_retries:
-                    wait_sec = attempt * 2
-                    print(f"AnyModel connection error on attempt {attempt}/{max_retries}: {e}. Retrying in {wait_sec}s...")
-                    time.sleep(wait_sec)
-                    continue
-                raise Exception("Не удалось связаться с сервером генерации. Проверьте интернет или повторите через минуту")
-        raise Exception("Сервер генерации временно недоступен. Попробуйте чуть позже — баланс сохранён")
-
     def _post_images(self, body: dict) -> bytes:
         """Один запрос к images/generations с SSE-разбором на лету."""
         req = urllib.request.Request(
@@ -204,6 +163,9 @@ class AnyModelGenerator:
             except urllib.error.HTTPError as e:
                 raw = e.read().decode("utf-8", errors="replace")[:400]
                 last = f"HTTP {e.code}: {raw}"
+                if e.code == 404:
+                    # Модель недоступна у провайдера — пробуем резервную
+                    raise Exception(f"Модель {model} недоступна у провайдера (404)")
                 if e.code not in (429, 500, 502, 503, 504):
                     raise Exception(last)
                 wait = 20 + 20 * attempt
@@ -403,7 +365,7 @@ class AnyModelGenerator:
                 except Exception as e2:
                     err = e2
             if err is not None:
-                raise err
+                raise Exception("Сервис генерации временно недоступен. Попробуйте позже — баланс сохранён")
 
         # Черновик (free_low) — вотермарка (SPEC 4)
         if tier == "free_low":

@@ -136,6 +136,8 @@ export function useUploadFlow({ user, onUserUpdate, jobId, styleId, directionId 
             errMsg = 'Сервер временно занят большим количеством запросов. Попробуйте через полминуты — баланс сохранен'
           } else if (errMsg.includes('503') || errMsg.includes('Service Unavailable') || errMsg.includes('502') || errMsg.includes('504')) {
             errMsg = 'Сервер генерации временно перегружен. Попробуйте еще раз через минуту — баланс сохранен'
+          } else if (errMsg.includes('404') || errMsg.includes('недоступна')) {
+            errMsg = 'Сервис генерации временно недоступен. Попробуйте позже — баланс сохранен'
           }
           setError(errMsg)
           setBusy(false)
@@ -289,6 +291,8 @@ export function useUploadFlow({ user, onUserUpdate, jobId, styleId, directionId 
       let userErr = 'Не удалось запустить генерацию. Проверьте интернет и попробуйте снова'
       if (msg.includes('503') || msg.includes('Service Unavailable') || msg.includes('502') || msg.includes('504')) {
         userErr = 'Сервер генерации временно перегружен. Попробуйте еще раз через минуту'
+      } else if (msg.includes('404') || msg.includes('недоступна')) {
+        userErr = 'Сервис генерации временно недоступен. Попробуйте позже'
       }
       setError(userErr)
       setBusy(false)
