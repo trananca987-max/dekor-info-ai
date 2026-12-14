@@ -1164,7 +1164,9 @@ if os.path.isdir(_DIST):
     @app.get("/")
     async def spa_index():
         from fastapi.responses import FileResponse
-        return FileResponse(os.path.join(_DIST, "index.html"))
+        r = FileResponse(os.path.join(_DIST, "index.html"))
+        r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        return r
 
     @app.get("/{full_path:path}")
     async def spa_fallback(full_path: str):
@@ -1172,7 +1174,9 @@ if os.path.isdir(_DIST):
         candidate = os.path.join(_DIST, full_path)
         if full_path and os.path.isfile(candidate):
             return FileResponse(candidate)
-        return FileResponse(os.path.join(_DIST, "index.html"))
+        r = FileResponse(os.path.join(_DIST, "index.html"))
+        r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        return r
 
 
 if __name__ == "__main__":
