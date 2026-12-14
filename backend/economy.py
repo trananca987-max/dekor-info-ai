@@ -20,6 +20,12 @@ COST_PER_IMAGE_RUB = 0.354
 # Стоимость 1 генерации
 COST_DESIGN = 1
 
+# Курс кредитов (§5) — отображение; истина списаний на сервере
+COST_LOW = 1
+COST_MEDIUM = 5
+COST_HD = 15
+COST_VARIATIONS = 10
+
 # Стартовый грант (§5): 15 дизайнов в credits_paid, ровно 1 раз
 STARTER_GRANT = 15
 
@@ -157,6 +163,11 @@ def get_next_reset_date_str(user) -> str:
     day = next_date.day
     month = RU_MONTHS[next_date.month] if 1 <= next_date.month <= 12 else ""
     return f"{day} {month}".strip()
+
+
+def variants_limit_for(user) -> int:
+    """SPEC §3.6/§7.2: первую неделю — 2 варианта, далее — 1."""
+    return 2 if account_age_days(user) < 7 else 1
 
 
 def balance_line(user) -> dict:
