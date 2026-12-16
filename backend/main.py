@@ -547,7 +547,7 @@ def _refund(user, wallet: str, cost: int, quality: str):
 
 async def process_generation(task_id: str, file_path: str, style_prompt: str,
                              engine_tier: str, generation_id: int,
-                             mode: str = "style"):
+                             mode: str = "style", prefer_fast: bool = False):
     """Background: генерация через anymodel.org.
     
     БАГ-3 фикс: использует собственную сессию БД вместо request-scoped `db_session`.
@@ -558,7 +558,8 @@ async def process_generation(task_id: str, file_path: str, style_prompt: str,
         loop = asyncio.get_running_loop()
         result_path, processing_time = await loop.run_in_executor(
             None,
-            lambda: ai_gen.generate_interior(file_path, style_prompt, engine_tier, mode))
+            lambda: ai_gen.generate_interior(file_path, style_prompt, engine_tier, mode,
+                                             prefer_fast=prefer_fast))
 
         result_filename = os.path.basename(result_path)
         result_url = f"/results/{result_filename}"
@@ -709,6 +710,8 @@ async def generate_design(req: Request, request: dict, background_tasks: Backgro
     # Списание (сервер — единственный источник истины)
     wallet, engine_tier, cost = _charge(user, quality, db)
     db.commit()
+    # Преимущество платящих: оплаченный пакет → сразу быстрая модель nano-banana-3
+    prefer_fast = bool(user.has_ever_paid)
 
     prompt = _build_prompt(job_id, style_id)
 
@@ -736,7 +739,7 @@ async def generate_design(req: Request, request: dict, background_tasks: Backgro
     task_id = f"{user_id}_{generation.id}"
     background_tasks.add_task(
         process_generation, task_id, file_path, prompt, engine_tier,
-        generation.id, "style")
+        generation.id, "style", prefer_fast)
 
     eco.ensure_daily_wallet(user)
     db.commit()
@@ -806,7 +809,7 @@ async def enhance_hd(req: Request, generation_id: int, request: dict,
         "Enhance this interior design photo: increase sharpness and micro-detail, "
         "refine textures and lighting, keep composition, colors and all objects exactly "
         "the same. Photorealistic high definition.",
-        engine_tier, generation.id, "enhance")
+        engine_tier, generation.id, "enhance", bool(user.has_ever_paid))
     return {"task_id": task_id, "cost": cost,
             "credits_left": user.credits_paid or 0, "stars_left": user.credits_paid or 0}
 
@@ -899,7 +902,7 @@ async def make_variations(req: Request, generation_id: int, request: dict,
         background_tasks.add_task(
             process_generation, task_id, original_path,
             f"{style_prompt}{seed_hint}",
-            "premium", generation.id, "style")
+            "premium", generation.id, "style", bool(user.has_ever_paid))
         tasks.append(task_id)
     return {"task_ids": tasks, "cost": eco.COST_VARIATIONS,
             "credits_left": user.credits_paid or 0, "stars_left": user.credits_paid or 0}
@@ -971,7 +974,7 @@ async def refine_text(req: Request, generation_id: int, request: dict,
     task_id = f"{user_id}_{generation.id}"
     background_tasks.add_task(
         process_generation, task_id, ref_path,
-        prompt, engine_tier, generation.id, "refine_text")
+        prompt, engine_tier, generation.id, "refine_text", bool(user.has_ever_paid))
 
     try:
         db.add(AnalyticsEvent(user_id=user_id, event="refine_text",

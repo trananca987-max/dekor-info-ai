@@ -44,6 +44,9 @@ IMAGE_MODEL = os.getenv("IMAGE_MODEL", "cx/gpt-image-2.5")
 IMAGE_MODEL_FALLBACK = os.getenv("IMAGE_MODEL_FALLBACK",
                                  "flow/nano-banana-3,cx/gpt-image-2.6")
 IMAGE_MODELS_FALLBACK = [m.strip() for m in IMAGE_MODEL_FALLBACK.split(",") if m.strip()]
+# Быстрая модель для платящих пользователей (есть оплаченный пакет):
+# рисуем сразу на ней, без ожидания gpt-image-2.5.
+IMAGE_MODEL_PAID = os.getenv("IMAGE_MODEL_PAID", "flow/nano-banana-3")
 IMAGE_TIMEOUT = 360          # cx/gpt-image-* может рисовать до 3 минут
 IMAGE_ATTEMPTS = 2           # повторы при 503/429, потом резерв
 # Сколько секунд ждать основную gpt-image модель, прежде чем уйти на резерв.
@@ -353,7 +356,8 @@ class AnyModelGenerator:
             return ""
 
     def generate(self, image_path: str, style_prompt: str,
-                 tier: str = "pro", mode: str = "style") -> tuple[str, float]:
+                 tier: str = "pro", mode: str = "style",
+                 prefer_fast: bool = False) -> tuple[str, float]:
         """
         Главная точка входа.
         mode: 'style' (редизайн комнаты) | 'empty' (удалить мебель)
@@ -379,6 +383,11 @@ class AnyModelGenerator:
             pass
 
         model, api_mode, extra = TIER_ENGINE.get(tier, TIER_ENGINE["pro"])
+        if prefer_fast:
+            # Оплаченный пакет: сразу быстрая модель, без ожидания gpt-image
+            model = IMAGE_MODEL_PAID
+        # quality передаём только моделям cx/gpt-image-*
+        extra = extra if "gpt-image" in model else {}
 
         if mode == "empty":
             prompt = EMPTY_ROOM_PROMPT
@@ -402,7 +411,7 @@ class AnyModelGenerator:
         # Основную gpt-image модель ждём не дольше IMAGE_PRIMARY_WAIT: если она
         # занята, быстрее уйти на более дорогой резерв, чем ждать 2+ минуты.
         primary_wait = IMAGE_PRIMARY_WAIT if (
-            IMAGE_PRIMARY_WAIT > 0 and "gpt-image" in model) else None
+            not prefer_fast and IMAGE_PRIMARY_WAIT > 0 and "gpt-image" in model) else None
         try:
             result = self._images_api(prompt, extra, ref_bytes=img_bytes, model=model,
                                       total_timeout=primary_wait)
@@ -445,8 +454,9 @@ class AnyModelGenerator:
 # Совместимость со старым кодом main.py
 class AIGenerator(AnyModelGenerator):
     def generate_interior(self, image_path: str, style_prompt: str,
-                          tier: str = "pro", mode: str = "style"):
-        return self.generate(image_path, style_prompt, tier, mode)
+                          tier: str = "pro", mode: str = "style",
+                          prefer_fast: bool = False):
+        return self.generate(image_path, style_prompt, tier, mode, prefer_fast=prefer_fast)
 
     def optimize_image(self, image_path: str, max_size: int = 1024) -> str:
         try:
