@@ -6,7 +6,9 @@ AnyModel AI Generator — генерация дизайна интерьера �
 Референс — поле images (data URL base64).
 Качество: low (черновик) | medium (PRO/PREMIUM) | high (HD).
 
-Резерв по списку IMAGE_MODEL_FALLBACK: cx/gpt-image-2.6, flow/nano-banana-3.
+Основную модель (cx/gpt-image-2.5) ждём не дольше IMAGE_PRIMARY_WAIT секунд
+(по умолчанию 30), затем переходим на более дорогие резервные модели.
+Резерв по списку IMAGE_MODEL_FALLBACK: flow/nano-banana-3, cx/gpt-image-2.6.
 (flow/nano-banana-2 не используем — самая дорогая. ag/gemini-3.1-flash-image
 отключён провайдером 2026-11-09, на нём падали все тарифы.)
 
@@ -20,8 +22,10 @@ AnyModel AI Generator — генерация дизайна интерьера �
 import os
 import base64
 import json
+import socket
 import time
 import re
+import urllib.error
 import urllib.request
 from dotenv import load_dotenv
 
@@ -38,10 +42,13 @@ RESULTS_DIR = os.path.join(DATA_DIR, "results")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "cx/gpt-image-2.5")
 # Резерв: список через запятую, пробуем по порядку
 IMAGE_MODEL_FALLBACK = os.getenv("IMAGE_MODEL_FALLBACK",
-                                 "cx/gpt-image-2.6,flow/nano-banana-3")
+                                 "flow/nano-banana-3,cx/gpt-image-2.6")
 IMAGE_MODELS_FALLBACK = [m.strip() for m in IMAGE_MODEL_FALLBACK.split(",") if m.strip()]
 IMAGE_TIMEOUT = 360          # cx/gpt-image-* может рисовать до 3 минут
 IMAGE_ATTEMPTS = 2           # повторы при 503/429, потом резерв
+# Сколько секунд ждать основную gpt-image модель, прежде чем уйти на резерв.
+# 0 — ждать без ограничения (старое поведение).
+IMAGE_PRIMARY_WAIT = float(os.getenv("IMAGE_PRIMARY_WAIT", "30"))
 
 # Модели и качество по тарифам (серия 6d + SPEC_decor_ai 5)
 TIER_ENGINE = {
@@ -105,21 +112,46 @@ class AnyModelGenerator:
             raise Exception(f"No image in response: {txt[:200]}")
         return self._image_from_json(json.loads(m.group(1).strip()))
 
-    def _post_images(self, body: dict) -> bytes:
+    @staticmethod
+    def _iter_sse_lines(r, deadline=None):
+        """Строки SSE, но не дольше deadline (абсолютное время, time.time())."""
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("image request deadline")
+                try:
+                    r.fp.raw._sock.settimeout(remaining)
+                except Exception:
+                    pass
+            line = r.readline()
+            if not line:
+                return
+            yield line
+
+    def _post_images(self, body: dict, deadline=None) -> bytes:
         """Один запрос к images/generations с SSE-разбором на лету."""
         req = urllib.request.Request(
             f"{ANYMODEL_BASE}/v1/images/generations",
             data=json.dumps(body).encode(), method="POST")
         for k, v in self._headers().items():
             req.add_header(k, v)
-        with urllib.request.urlopen(req, timeout=IMAGE_TIMEOUT) as r:
+        timeout = IMAGE_TIMEOUT
+        if deadline is not None:
+            timeout = max(1.0, min(IMAGE_TIMEOUT, deadline - time.time()))
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             ctype = (r.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
+                if deadline is not None:
+                    try:
+                        r.fp.raw._sock.settimeout(max(1.0, deadline - time.time()))
+                    except Exception:
+                        pass
                 return self._parse_image_response(r.read())
             event = ""
             done = None
             error = None
-            for line in r:
+            for line in self._iter_sse_lines(r, deadline):
                 s = line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if s.startswith("event:"):
                     event = s[6:].strip()
@@ -137,12 +169,16 @@ class AnyModelGenerator:
 
     def _images_api(self, prompt: str, extra: dict,
                     ref_bytes: bytes = None, model: str = IMAGE_MODEL,
-                    attempts: int = IMAGE_ATTEMPTS) -> bytes:
+                    attempts: int = IMAGE_ATTEMPTS,
+                    total_timeout: float = None) -> bytes:
         """images/generations: t2i или edit по референсу (поле images).
 
         503 upstream_overloaded / 429 — провайдер временно занят:
         повторяем запрос. За неудачный запрос провайдер не списывает.
+        total_timeout — общий лимит времени на модель (сек); после него
+        запрос обрывается и generate() уходит на резервную модель.
         """
+        deadline = (time.time() + total_timeout) if total_timeout else None
         body = {
             "model": model,
             "prompt": prompt,
@@ -158,8 +194,10 @@ class AnyModelGenerator:
 
         last = None
         for attempt in range(attempts):
+            if deadline is not None and time.time() >= deadline:
+                raise Exception(f"Модель {model} не ответила за {int(total_timeout)} с")
             try:
-                return self._post_images(body)
+                return self._post_images(body, deadline=deadline)
             except urllib.error.HTTPError as e:
                 raw = e.read().decode("utf-8", errors="replace")[:400]
                 last = f"HTTP {e.code}: {raw}"
@@ -172,10 +210,18 @@ class AnyModelGenerator:
                 m = re.search(r'"retry_after_seconds"\s*:\s*(\d+)', raw)
                 if m:
                     wait = min(int(m.group(1)), 90)
-                # Провайдер просит ждать дольше 45с — не ждём, сразу резерв
-                if wait > 45:
+                # Провайдер просит ждать дольше 45с или лимит вышел — сразу резерв
+                if wait > 45 or (deadline and time.time() + wait > deadline):
                     raise Exception(last)
             except Exception as e:
+                timeout_err = (
+                    isinstance(e, (TimeoutError, socket.timeout))
+                    or (isinstance(e, urllib.error.URLError)
+                        and isinstance(e.reason, (TimeoutError, socket.timeout)))
+                    or "timed out" in str(e).lower()
+                )
+                if timeout_err:
+                    raise Exception(f"Модель {model} не ответила за {int(total_timeout)} с")
                 last = str(e)
                 busy = ("upstream_overloaded" in last or "temporarily" in last
                         or "overloaded" in last)
@@ -183,8 +229,8 @@ class AnyModelGenerator:
                     raise
                 m = re.search(r'retry_after_seconds"?\s*:\s*(\d+)', last)
                 wait = int(m.group(1)) if m else 30 + 30 * attempt
-                # Провайдер просит ждать дольше 45с — не ждём, сразу резерв
-                if wait > 45:
+                # Провайдер просит ждать дольше 45с или лимит вышел — сразу резерв
+                if wait > 45 or (deadline and time.time() + wait > deadline):
                     raise
             print(f"⚠️ {model} attempt {attempt + 1}/{attempts} failed: {last[:160]}")
             if attempt < attempts - 1:
@@ -353,8 +399,13 @@ class AnyModelGenerator:
         else:  # style
             prompt = f"{style_prompt}. Keep the room structure, windows and layout unchanged."
 
+        # Основную gpt-image модель ждём не дольше IMAGE_PRIMARY_WAIT: если она
+        # занята, быстрее уйти на более дорогой резерв, чем ждать 2+ минуты.
+        primary_wait = IMAGE_PRIMARY_WAIT if (
+            IMAGE_PRIMARY_WAIT > 0 and "gpt-image" in model) else None
         try:
-            result = self._images_api(prompt, extra, ref_bytes=img_bytes, model=model)
+            result = self._images_api(prompt, extra, ref_bytes=img_bytes, model=model,
+                                      total_timeout=primary_wait)
         except Exception as e:
             err = e
             for fb in IMAGE_MODELS_FALLBACK:
