@@ -101,7 +101,7 @@ class AnyModelGenerator:
         if not m:
             err = re.search(r"event: error\s*\ndata: (.+)", txt)
             if err:
-                raise Exception(f"Image API error: {err.group(1)[:250]}")
+                raise Exception(f"Image API error: {err.group(1)[:600]}")
             raise Exception(f"No image in response: {txt[:200]}")
         return self._image_from_json(json.loads(m.group(1).strip()))
 
@@ -132,7 +132,7 @@ class AnyModelGenerator:
             if done:
                 return self._image_from_json(json.loads(done))
             if error:
-                raise Exception(f"Image API error: {error[:250]}")
+                raise Exception(f"Image API error: {error[:600]}")
             raise Exception("No image in SSE response")
 
     def _images_api(self, prompt: str, extra: dict,
