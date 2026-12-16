@@ -156,6 +156,24 @@ async def startup_event():
                     print("📡 Telegram webhook:", resp.read().decode()[:200])
             except Exception as e:
                 print("⚠️ Webhook setup failed:", e)
+            # Кнопка меню (Mini App) должна вести на текущий домен приложения,
+            # иначе Telegram откроет старый домен с устаревшим кодом.
+            try:
+                import json as _json
+                app_url = os.getenv("PUBLIC_URL") or \
+                    webhook_url.rsplit("/api/", 1)[0]
+                menu = {"type": "web_app", "text": "Открыть",
+                        "web_app": {"url": app_url}}
+                data = urllib.parse.urlencode({
+                    "menu_button": _json.dumps(menu, ensure_ascii=False),
+                }).encode()
+                req = urllib.request.Request(
+                    f"https://api.telegram.org/bot{bot_token}/setChatMenuButton",
+                    data=data)
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    print("📱 Telegram menu button:", resp.read().decode()[:200])
+            except Exception as e:
+                print("⚠️ Menu button setup failed:", e)
 
         asyncio.create_task(_set_webhook())
 
@@ -973,10 +991,41 @@ async def refine_text(req: Request, generation_id: int, request: dict,
 
 
 @app.get("/api/generate/{task_id}")
-async def get_generation_status(task_id: str):
-    if task_id not in generation_tasks:
+async def get_generation_status(task_id: str, db: Session = Depends(get_db)):
+    if task_id in generation_tasks:
+        return generation_tasks[task_id]
+    # Резерв: задача могла потеряться из памяти при перезапуске контейнера.
+    # Смотрим статус в БД по id генерации (task_id = "{user_id}_{generation_id}").
+    try:
+        gen_id = int(task_id.split("_")[-1])
+    except Exception:
         raise HTTPException(status_code=404, detail="Task not found")
-    return generation_tasks[task_id]
+    gen = db.query(Generation).filter(Generation.id == gen_id).first()
+    if not gen:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if gen.status == "completed" and gen.result_image_url:
+        return {"status": "completed", "result_url": gen.result_image_url,
+                "preview_url": gen.preview_url}
+    if gen.status == "failed":
+        return {"status": "failed", "error": gen.error_message or "Ошибка генерации"}
+    # Задача ещё в работе. Если она «зависла» слишком долго (процесс был
+    # перезапущен и фоновая задача погибла) — закрываем с возвратом баланса.
+    created = gen.created_at
+    if created is not None:
+        if created.tzinfo is None:
+            from datetime import timezone as _tz
+            created = created.replace(tzinfo=_tz.utc)
+        from datetime import timezone as _tz2
+        age = (datetime.now(_tz2.utc) - created).total_seconds()
+        if age > 480:
+            gen.status = "failed"
+            gen.error_message = "Сервер был перезапущен во время генерации. Дизайн возвращён на баланс"
+            user = db.query(User).filter(User.telegram_id == gen.user_id).first()
+            if user:
+                _refund(user, gen.wallet or "paid", gen.cost_stars or 0, gen.quality or "medium")
+            db.commit()
+            return {"status": "failed", "error": gen.error_message}
+    return {"status": "processing", "progress": 60}
 
 
 @app.get("/api/users/{user_id}/generations")
