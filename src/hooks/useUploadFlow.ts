@@ -288,11 +288,22 @@ export function useUploadFlow({ user, onUserUpdate, jobId, styleId, directionId 
       // §7.6: ошибка до старта задачи — сервер не списал, возвращаем на upload
       logEvent(user.telegram_id, 'generation_error', { job_id: jobId, stage: 'start' })
       const msg = e?.message || ''
-      let userErr = 'Не удалось запустить генерацию. Проверьте интернет и попробуйте снова'
-      if (msg.includes('503') || msg.includes('Service Unavailable') || msg.includes('502') || msg.includes('504')) {
+      const detail = typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : ''
+      let userErr = 'Не удалось запустить генерацию. Попробуйте еще раз'
+      if (/Network Error|Failed to fetch|timeout|ECONNABORTED/i.test(msg)) {
+        userErr = 'Не удалось запустить генерацию. Проверьте интернет и попробуйте снова'
+      } else if (/status code 5\d\d/.test(msg) || msg.includes('Service Unavailable') || msg.includes('502') || msg.includes('503') || msg.includes('504')) {
         userErr = 'Сервер генерации временно перегружен. Попробуйте еще раз через минуту'
       } else if (msg.includes('404') || msg.includes('недоступна')) {
         userErr = 'Сервис генерации временно недоступен. Попробуйте позже'
+      } else if (msg.includes('401') || msg.includes('403') || msg.includes('авторизац')) {
+        userErr = 'Сессия устарела. Закройте приложение и откройте заново через кнопку меню бота'
+      } else if (msg.includes('402') || detail.includes('закончились')) {
+        userErr = detail || 'Дизайны закончились. Пополните баланс'
+      } else if (msg.includes('413')) {
+        userErr = 'Фото слишком большое. Выберите другое фото'
+      } else if (detail) {
+        userErr = detail
       }
       setError(userErr)
       setBusy(false)

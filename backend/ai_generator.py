@@ -172,13 +172,20 @@ class AnyModelGenerator:
                 m = re.search(r'"retry_after_seconds"\s*:\s*(\d+)', raw)
                 if m:
                     wait = min(int(m.group(1)), 90)
+                # Провайдер просит ждать дольше 45с — не ждём, сразу резерв
+                if wait > 45:
+                    raise Exception(last)
             except Exception as e:
                 last = str(e)
                 busy = ("upstream_overloaded" in last or "temporarily" in last
                         or "overloaded" in last)
                 if not busy or attempt == attempts - 1:
                     raise
-                wait = 30 + 30 * attempt
+                m = re.search(r'retry_after_seconds"?\s*:\s*(\d+)', last)
+                wait = int(m.group(1)) if m else 30 + 30 * attempt
+                # Провайдер просит ждать дольше 45с — не ждём, сразу резерв
+                if wait > 45:
+                    raise
             print(f"⚠️ {model} attempt {attempt + 1}/{attempts} failed: {last[:160]}")
             if attempt < attempts - 1:
                 time.sleep(wait)
@@ -390,18 +397,20 @@ class AIGenerator(AnyModelGenerator):
                           tier: str = "pro", mode: str = "style"):
         return self.generate(image_path, style_prompt, tier, mode)
 
-    def optimize_image(self, image_path: str, max_size: int = 1536) -> str:
+    def optimize_image(self, image_path: str, max_size: int = 1024) -> str:
         try:
             from PIL import Image, ImageOps
             img = Image.open(image_path)
             # Автоматический поворот по EXIF тегу ориентации камеры
             img = ImageOps.exif_transpose(img)
             if max(img.size) > max_size:
-                img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+                # BILINEAR вместо LANCZOS: на 0.3 vCPU загрузка быстрее в разы,
+                # а модель всё равно получает референс не больше 1024px
+                img.thumbnail((max_size, max_size), Image.Resampling.BILINEAR)
             if img.mode != "RGB":
                 img = img.convert("RGB")
             optimized = image_path.rsplit(".", 1)[0] + "_opt.jpg"
-            img.save(optimized, "JPEG", quality=85, optimize=True)
+            img.save(optimized, "JPEG", quality=82)
             return optimized
         except Exception as e:
             print(f"Optimization error: {str(e)}")
