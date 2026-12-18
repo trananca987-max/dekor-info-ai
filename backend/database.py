@@ -1,5 +1,6 @@
 import os
 from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
 from .models import Base
@@ -48,7 +49,15 @@ def _build_engine():
                     libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
                 )
 
-            return create_engine("sqlite://", creator=_connect)
+            # NullPool: libsql/Turso connections become stale/detached when kept
+            # in SQLAlchemy's pool (AssertionError: can't 'checkout' a detached
+            # connection fairy). Open a fresh libsql connection per session.
+            return create_engine(
+                "sqlite://",
+                creator=_connect,
+                poolclass=NullPool,
+                connect_args={"check_same_thread": False},
+            )
 
     # SQLite fallback
     db_url = SQLITE_URL if SQLITE_URL else f"sqlite:///{os.path.join(DATA_DIR, 'dekorinfo.db')}"
